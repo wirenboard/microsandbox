@@ -537,16 +537,108 @@ impl Image {
         Ok(removed)
     }
 
-    /// Run full garbage collection: orphaned layers.
+    /// Garbage-collect manifests that no image reference and no sandbox
+    /// points at, together with their fsmeta/VMDK artifacts.
+    ///
+    /// Re-pulling a moving tag (`:latest`) repoints its `image_ref` at the
+    /// new manifest but leaves the old manifest row behind. Its
+    /// `manifest_layer` rows then keep every superseded layer alive, so
+    /// [`gc_layers`](Self::gc_layers) alone never reclaims anything and
+    /// the layer cache grows by one image per tag update. Run this first.
+    ///
+    /// Manifests still pinned by a sandbox (`sandbox_rootfs`) are kept;
+    /// the FK on that table is `ON DELETE RESTRICT`, so a sandbox
+    /// inserted concurrently fails the transaction instead of losing
+    /// its rootfs.
+    ///
+    /// Returns `(manifests_removed, fsmeta_removed, vmdk_removed)`.
+    pub async fn gc_manifests(local: &LocalBackend) -> MicrosandboxResult<(u32, u32, u32)> {
+        let pools = local.db().await?;
+
+        let orphan_digests: Vec<String> = pools
+            .write()
+            .transaction(|txn| async move {
+                let mut referenced: std::collections::HashSet<i32> =
+                    image_ref_entity::Entity::find()
+                        .all(&txn)
+                        .await?
+                        .into_iter()
+                        .map(|r| r.manifest_id)
+                        .collect();
+                referenced.extend(
+                    sandbox_rootfs_entity::Entity::find()
+                        .all(&txn)
+                        .await?
+                        .into_iter()
+                        .filter_map(|r| r.manifest_id),
+                );
+
+                let orphans: Vec<manifest_entity::Model> = manifest_entity::Entity::find()
+                    .all(&txn)
+                    .await?
+                    .into_iter()
+                    .filter(|m| !referenced.contains(&m.id))
+                    .collect();
+
+                if !orphans.is_empty() {
+                    // Cascades to config and manifest_layer.
+                    manifest_entity::Entity::delete_many()
+                        .filter(manifest_entity::Column::Id.is_in(orphans.iter().map(|m| m.id)))
+                        .exec(&txn)
+                        .await?;
+                }
+
+                Ok::<_, MicrosandboxError>((txn, orphans.into_iter().map(|m| m.digest).collect()))
+            })
+            .await?;
+
+        let mut fsmeta_removed = 0u32;
+        let mut vmdk_removed = 0u32;
+
+        // Best-effort on-disk cleanup (outside transaction).
+        if let Ok(cache) = GlobalCache::new(&local.cache_dir()) {
+            for digest in orphan_digests
+                .iter()
+                .filter_map(|d| d.parse::<Digest>().ok())
+            {
+                if tokio::fs::remove_file(cache.fsmeta_erofs_path(&digest))
+                    .await
+                    .is_ok()
+                {
+                    fsmeta_removed += 1;
+                }
+                let _ = tokio::fs::remove_file(cache.fsmeta_erofs_lock_path(&digest)).await;
+                if tokio::fs::remove_file(cache.vmdk_path(&digest))
+                    .await
+                    .is_ok()
+                {
+                    vmdk_removed += 1;
+                }
+                let _ = tokio::fs::remove_file(cache.vmdk_lock_path(&digest)).await;
+            }
+        }
+
+        Ok((orphan_digests.len() as u32, fsmeta_removed, vmdk_removed))
+    }
+
+    /// Run full garbage collection: orphaned manifests, then the layers
+    /// they were holding.
+    ///
+    /// Returns the number of layers removed.
     pub async fn gc(local: &LocalBackend) -> MicrosandboxResult<u32> {
+        Self::gc_manifests(local).await?;
         Self::gc_layers(local).await
     }
 
     /// Remove cached image data that is not used by any sandbox.
     pub async fn prune(local: &LocalBackend) -> MicrosandboxResult<ImagePruneReport> {
+        let (manifests_removed, fsmeta_removed, vmdk_removed) = Self::gc_manifests(local).await?;
         let layers_removed = Self::gc_layers(local).await?;
         Ok(ImagePruneReport {
+            manifests_removed,
             layers_removed,
+            fsmeta_removed,
+            vmdk_removed,
             ..Default::default()
         })
     }
@@ -811,4 +903,100 @@ async fn try_persist_fast_path(
         .await?;
 
     Ok(Some(image_ref_model.id))
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn digest(c: char) -> String {
+        format!("sha256:{}", c.to_string().repeat(64))
+    }
+
+    fn metadata(manifest: char, layers: &[char]) -> CachedImageMetadata {
+        CachedImageMetadata {
+            manifest_digest: digest(manifest),
+            config_digest: digest(manifest),
+            raw_manifest_json: "{}".into(),
+            raw_config_json: "{}".into(),
+            config: ImageConfig::default(),
+            layers: layers
+                .iter()
+                .map(|&l| CachedLayerMetadata {
+                    digest: digest(l),
+                    media_type: None,
+                    size_bytes: None,
+                    diff_id: digest(l),
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prune_reclaims_layers_of_superseded_tag() {
+        let temp = tempdir().unwrap();
+        let local = LocalBackend::builder()
+            .home(temp.path())
+            .build()
+            .await
+            .unwrap();
+        let cache = GlobalCache::new(&local.cache_dir()).unwrap();
+
+        // Two pulls of the same moving tag sharing layer `b`.
+        Image::persist(&local, "example.com/img:latest", metadata('1', &['a', 'b']))
+            .await
+            .unwrap();
+        Image::persist(&local, "example.com/img:latest", metadata('2', &['b', 'c']))
+            .await
+            .unwrap();
+
+        let old: Digest = digest('1').parse().unwrap();
+        let new: Digest = digest('2').parse().unwrap();
+        for path in [cache.vmdk_path(&old), cache.vmdk_path(&new)] {
+            tokio::fs::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::write(&path, b"").await.unwrap();
+        }
+        for l in ['a', 'b', 'c'] {
+            let path = cache.layer_erofs_path(&digest(l).parse().unwrap());
+            tokio::fs::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::write(&path, b"").await.unwrap();
+        }
+
+        let report = Image::prune(&local).await.unwrap();
+        assert_eq!(report.manifests_removed, 1);
+        assert_eq!(report.vmdk_removed, 1);
+        assert_eq!(report.layers_removed, 1);
+
+        assert!(!cache.vmdk_path(&old).exists());
+        assert!(cache.vmdk_path(&new).exists());
+        assert!(
+            !cache
+                .layer_erofs_path(&digest('a').parse().unwrap())
+                .exists()
+        );
+        assert!(
+            cache
+                .layer_erofs_path(&digest('b').parse().unwrap())
+                .exists()
+        );
+        assert!(
+            cache
+                .layer_erofs_path(&digest('c').parse().unwrap())
+                .exists()
+        );
+
+        // The current image stays intact; a second prune is a no-op.
+        assert!(Image::get(&local, "example.com/img:latest").await.is_ok());
+        let report = Image::prune(&local).await.unwrap();
+        assert_eq!(report.manifests_removed + report.layers_removed, 0);
+    }
 }
