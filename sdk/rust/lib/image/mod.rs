@@ -562,11 +562,15 @@ impl Image {
     /// boots (and is NULL when the manifest row was missing then), whereas
     /// `manifest_digest` is persisted with the sandbox row itself.
     ///
-    /// The whole pass is skipped while any `image_ref` was repointed within
-    /// [`MANIFEST_GC_GRACE`]: a `Sandbox::create` that resolved the
+    /// The whole pass is skipped while any `image_ref` points at a manifest
+    /// first seen within [`MANIFEST_GC_GRACE`], i.e. a tag was moved to a
+    /// new manifest recently: a `Sandbox::create` that resolved the
     /// previous manifest just before the repoint has not inserted its
     /// sandbox row yet, and deleting its vmdk/layers under it would fail
     /// the boot. Superseded manifests are reclaimed on a later run.
+    /// (`image_ref.updated_at` can't serve: the persist fast path bumps it
+    /// on every cached create. A repoint *back* to an older manifest is
+    /// not detected; that rollback-during-boot race is accepted.)
     ///
     /// Returns `(manifests_removed, fsmeta_removed, vmdk_removed)`.
     pub async fn gc_manifests(local: &LocalBackend) -> MicrosandboxResult<(u32, u32, u32)> {
@@ -584,15 +588,15 @@ impl Image {
             .write()
             .transaction(|txn| async move {
                 let image_refs = image_ref_entity::Entity::find().all(&txn).await?;
-                if image_refs
-                    .iter()
-                    .any(|r| r.updated_at.is_some_and(|t| t > cutoff))
-                {
+                let mut referenced_ids: HashSet<i32> =
+                    image_refs.iter().map(|r| r.manifest_id).collect();
+                let manifests = manifest_entity::Entity::find().all(&txn).await?;
+                if manifests.iter().any(|m| {
+                    referenced_ids.contains(&m.id) && m.created_at.is_some_and(|t| t > cutoff)
+                }) {
                     return Ok::<_, MicrosandboxError>((txn, Vec::new()));
                 }
 
-                let mut referenced_ids: HashSet<i32> =
-                    image_refs.iter().map(|r| r.manifest_id).collect();
                 referenced_ids.extend(
                     sandbox_rootfs_entity::Entity::find()
                         .all(&txn)
@@ -618,9 +622,7 @@ impl Image {
                         .map(|snap| snap.image_manifest_digest),
                 );
 
-                let orphans: Vec<manifest_entity::Model> = manifest_entity::Entity::find()
-                    .all(&txn)
-                    .await?
+                let orphans: Vec<manifest_entity::Model> = manifests
                     .into_iter()
                     .filter(|m| {
                         !referenced_ids.contains(&m.id) && !referenced_digests.contains(&m.digest)
@@ -1072,5 +1074,37 @@ mod tests {
         assert_eq!(report.manifests_removed + report.layers_removed, 0);
         assert!(cache.vmdk_path(&digest('1').parse().unwrap()).exists());
         assert!(layer_exists(&cache, 'a'));
+    }
+
+    #[tokio::test]
+    async fn test_prune_is_not_blocked_by_cached_creates() {
+        let (local, cache, _temp) = three_pulls().await;
+
+        // The pulls happened two hours ago...
+        let pools = local.db().await.unwrap();
+        let long_ago = chrono::Utc::now().naive_utc() - chrono::Duration::hours(2);
+        manifest_entity::Entity::update_many()
+            .col_expr(manifest_entity::Column::CreatedAt, Expr::value(long_ago))
+            .exec(pools.write())
+            .await
+            .unwrap();
+        image_ref_entity::Entity::update_many()
+            .col_expr(image_ref_entity::Column::UpdatedAt, Expr::value(long_ago))
+            .exec(pools.write())
+            .await
+            .unwrap();
+        // ...and a cached create just now took the persist fast path,
+        // which bumps image_ref.updated_at. That must not hold GC off.
+        Image::persist(&local, "example.com/img:latest", metadata('3', &['c', 'd']))
+            .await
+            .unwrap();
+
+        let report = Image::prune(&local).await.unwrap();
+        assert_eq!(report.manifests_removed, 2);
+        assert_eq!(report.layers_removed, 2);
+        assert!(!layer_exists(&cache, 'a'));
+        assert!(!layer_exists(&cache, 'b'));
+        assert!(layer_exists(&cache, 'c'));
+        assert!(layer_exists(&cache, 'd'));
     }
 }
