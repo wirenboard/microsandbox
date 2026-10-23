@@ -4,6 +4,8 @@
 //! OCI image metadata in the database. The on-disk layer cache is managed
 //! by [`microsandbox_image::GlobalCache`]; this module owns the DB lifecycle.
 
+use std::collections::HashSet;
+
 use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, JoinType, PaginatorTrait, QueryFilter, QueryOrder,
     QuerySelect, RelationTrait, Set,
@@ -20,9 +22,17 @@ use crate::{
     db::entity::{
         config as config_entity, image_ref as image_ref_entity, layer as layer_entity,
         manifest as manifest_entity, manifest_layer as manifest_layer_entity,
-        sandbox_rootfs as sandbox_rootfs_entity,
+        sandbox as sandbox_entity, sandbox_rootfs as sandbox_rootfs_entity,
+        snapshot as snapshot_entity,
     },
 };
+
+//--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+/// How long after any tag repoint [`Image::gc_manifests`] holds off.
+pub const MANIFEST_GC_GRACE: chrono::Duration = chrono::Duration::hours(1);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -537,8 +547,8 @@ impl Image {
         Ok(removed)
     }
 
-    /// Garbage-collect manifests that no image reference and no sandbox
-    /// points at, together with their fsmeta/VMDK artifacts.
+    /// Garbage-collect manifests that nothing references any more,
+    /// together with their fsmeta/VMDK artifacts.
     ///
     /// Re-pulling a moving tag (`:latest`) repoints its `image_ref` at the
     /// new manifest but leaves the old manifest row behind. Its
@@ -546,26 +556,44 @@ impl Image {
     /// [`gc_layers`](Self::gc_layers) alone never reclaims anything and
     /// the layer cache grows by one image per tag update. Run this first.
     ///
-    /// Manifests still pinned by a sandbox (`sandbox_rootfs`) are kept;
-    /// the FK on that table is `ON DELETE RESTRICT`, so a sandbox
-    /// inserted concurrently fails the transaction instead of losing
-    /// its rootfs.
+    /// A manifest is kept while an `image_ref`, a `sandbox_rootfs` pin, a
+    /// sandbox config's `manifest_digest`, or a snapshot refers to it. The
+    /// config check matters because the pin is only written after the VM
+    /// boots (and is NULL when the manifest row was missing then), whereas
+    /// `manifest_digest` is persisted with the sandbox row itself.
+    ///
+    /// The whole pass is skipped while any `image_ref` was repointed within
+    /// [`MANIFEST_GC_GRACE`]: a `Sandbox::create` that resolved the
+    /// previous manifest just before the repoint has not inserted its
+    /// sandbox row yet, and deleting its vmdk/layers under it would fail
+    /// the boot. Superseded manifests are reclaimed on a later run.
     ///
     /// Returns `(manifests_removed, fsmeta_removed, vmdk_removed)`.
     pub async fn gc_manifests(local: &LocalBackend) -> MicrosandboxResult<(u32, u32, u32)> {
+        Self::gc_manifests_with_grace(local, MANIFEST_GC_GRACE).await
+    }
+
+    async fn gc_manifests_with_grace(
+        local: &LocalBackend,
+        grace: chrono::Duration,
+    ) -> MicrosandboxResult<(u32, u32, u32)> {
         let pools = local.db().await?;
+        let cutoff = chrono::Utc::now().naive_utc() - grace;
 
         let orphan_digests: Vec<String> = pools
             .write()
             .transaction(|txn| async move {
-                let mut referenced: std::collections::HashSet<i32> =
-                    image_ref_entity::Entity::find()
-                        .all(&txn)
-                        .await?
-                        .into_iter()
-                        .map(|r| r.manifest_id)
-                        .collect();
-                referenced.extend(
+                let image_refs = image_ref_entity::Entity::find().all(&txn).await?;
+                if image_refs
+                    .iter()
+                    .any(|r| r.updated_at.is_some_and(|t| t > cutoff))
+                {
+                    return Ok::<_, MicrosandboxError>((txn, Vec::new()));
+                }
+
+                let mut referenced_ids: HashSet<i32> =
+                    image_refs.iter().map(|r| r.manifest_id).collect();
+                referenced_ids.extend(
                     sandbox_rootfs_entity::Entity::find()
                         .all(&txn)
                         .await?
@@ -573,11 +601,30 @@ impl Image {
                         .filter_map(|r| r.manifest_id),
                 );
 
+                let mut referenced_digests: HashSet<String> = sandbox_entity::Entity::find()
+                    .all(&txn)
+                    .await?
+                    .into_iter()
+                    .filter_map(|sb| {
+                        let config: serde_json::Value = serde_json::from_str(&sb.config).ok()?;
+                        Some(config.get("manifest_digest")?.as_str()?.to_string())
+                    })
+                    .collect();
+                referenced_digests.extend(
+                    snapshot_entity::Entity::find()
+                        .all(&txn)
+                        .await?
+                        .into_iter()
+                        .map(|snap| snap.image_manifest_digest),
+                );
+
                 let orphans: Vec<manifest_entity::Model> = manifest_entity::Entity::find()
                     .all(&txn)
                     .await?
                     .into_iter()
-                    .filter(|m| !referenced.contains(&m.id))
+                    .filter(|m| {
+                        !referenced_ids.contains(&m.id) && !referenced_digests.contains(&m.digest)
+                    })
                     .collect();
 
                 if !orphans.is_empty() {
@@ -588,7 +635,7 @@ impl Image {
                         .await?;
                 }
 
-                Ok::<_, MicrosandboxError>((txn, orphans.into_iter().map(|m| m.digest).collect()))
+                Ok((txn, orphans.into_iter().map(|m| m.digest).collect()))
             })
             .await?;
 
@@ -937,8 +984,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_prune_reclaims_layers_of_superseded_tag() {
+    fn touch(path: &std::path::Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"").unwrap();
+    }
+
+    /// Three pulls of one moving tag: manifests 1 and 2 are superseded,
+    /// 3 is current. Layer `b` is shared by 1 and 2, `c` by 2 and 3.
+    /// Returns the backend, cache and tempdir guard.
+    async fn three_pulls() -> (LocalBackend, GlobalCache, tempfile::TempDir) {
         let temp = tempdir().unwrap();
         let local = LocalBackend::builder()
             .home(temp.path())
@@ -947,56 +1001,76 @@ mod tests {
             .unwrap();
         let cache = GlobalCache::new(&local.cache_dir()).unwrap();
 
-        // Two pulls of the same moving tag sharing layer `b`.
-        Image::persist(&local, "example.com/img:latest", metadata('1', &['a', 'b']))
-            .await
-            .unwrap();
-        Image::persist(&local, "example.com/img:latest", metadata('2', &['b', 'c']))
-            .await
-            .unwrap();
-
-        let old: Digest = digest('1').parse().unwrap();
-        let new: Digest = digest('2').parse().unwrap();
-        for path in [cache.vmdk_path(&old), cache.vmdk_path(&new)] {
-            tokio::fs::create_dir_all(path.parent().unwrap())
+        for (m, layers) in [('1', ['a', 'b']), ('2', ['b', 'c']), ('3', ['c', 'd'])] {
+            Image::persist(&local, "example.com/img:latest", metadata(m, &layers))
                 .await
                 .unwrap();
-            tokio::fs::write(&path, b"").await.unwrap();
+            let d: Digest = digest(m).parse().unwrap();
+            touch(&cache.vmdk_path(&d));
+            touch(&cache.fsmeta_erofs_path(&d));
+            for l in layers {
+                touch(&cache.layer_erofs_path(&digest(l).parse().unwrap()));
+            }
         }
-        for l in ['a', 'b', 'c'] {
-            let path = cache.layer_erofs_path(&digest(l).parse().unwrap());
-            tokio::fs::create_dir_all(path.parent().unwrap())
+        (local, cache, temp)
+    }
+
+    fn layer_exists(cache: &GlobalCache, l: char) -> bool {
+        cache.layer_erofs_path(&digest(l).parse().unwrap()).exists()
+    }
+
+    #[tokio::test]
+    async fn test_gc_reclaims_superseded_manifests_but_keeps_sandbox_ones() {
+        let (local, cache, _temp) = three_pulls().await;
+
+        // A stopped sandbox booted from manifest 2 whose rootfs pin never
+        // got written: only its config remembers the digest.
+        let pools = local.db().await.unwrap();
+        sandbox_entity::Entity::insert(sandbox_entity::ActiveModel {
+            name: Set("old-sandbox".into()),
+            config: Set(format!(r#"{{"manifest_digest":"{}"}}"#, digest('2'))),
+            status: Set(sandbox_entity::SandboxStatus::Stopped),
+            ..Default::default()
+        })
+        .exec(pools.write())
+        .await
+        .unwrap();
+
+        let (manifests, fsmeta, vmdk) =
+            Image::gc_manifests_with_grace(&local, chrono::Duration::zero())
                 .await
                 .unwrap();
-            tokio::fs::write(&path, b"").await.unwrap();
+        assert_eq!((manifests, fsmeta, vmdk), (1, 1, 1));
+        assert_eq!(Image::gc_layers(&local).await.unwrap(), 1);
+
+        let one: Digest = digest('1').parse().unwrap();
+        let two: Digest = digest('2').parse().unwrap();
+        assert!(!cache.vmdk_path(&one).exists());
+        assert!(!cache.fsmeta_erofs_path(&one).exists());
+        assert!(cache.vmdk_path(&two).exists());
+        assert!(cache.fsmeta_erofs_path(&two).exists());
+        assert!(!layer_exists(&cache, 'a'));
+        for l in ['b', 'c', 'd'] {
+            assert!(layer_exists(&cache, l), "layer {l} must survive");
         }
-
-        let report = Image::prune(&local).await.unwrap();
-        assert_eq!(report.manifests_removed, 1);
-        assert_eq!(report.vmdk_removed, 1);
-        assert_eq!(report.layers_removed, 1);
-
-        assert!(!cache.vmdk_path(&old).exists());
-        assert!(cache.vmdk_path(&new).exists());
-        assert!(
-            !cache
-                .layer_erofs_path(&digest('a').parse().unwrap())
-                .exists()
-        );
-        assert!(
-            cache
-                .layer_erofs_path(&digest('b').parse().unwrap())
-                .exists()
-        );
-        assert!(
-            cache
-                .layer_erofs_path(&digest('c').parse().unwrap())
-                .exists()
-        );
-
-        // The current image stays intact; a second prune is a no-op.
         assert!(Image::get(&local, "example.com/img:latest").await.is_ok());
+
+        // Nothing left to collect.
+        let report = Image::gc_manifests_with_grace(&local, chrono::Duration::zero())
+            .await
+            .unwrap();
+        assert_eq!(report, (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn test_prune_holds_off_right_after_a_tag_repoint() {
+        let (local, cache, _temp) = three_pulls().await;
+
+        // The tag was repointed moments ago: a create may still be booting
+        // the previous manifest, so nothing is collected yet.
         let report = Image::prune(&local).await.unwrap();
         assert_eq!(report.manifests_removed + report.layers_removed, 0);
+        assert!(cache.vmdk_path(&digest('1').parse().unwrap()).exists());
+        assert!(layer_exists(&cache, 'a'));
     }
 }

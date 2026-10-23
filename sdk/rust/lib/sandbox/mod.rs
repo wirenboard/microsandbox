@@ -1948,7 +1948,7 @@ pub(super) async fn reconcile_sandbox_runtime_state(
         return Ok(sandbox);
     };
 
-    if run.pid.is_some_and(pid_is_alive) {
+    if run_is_alive(&run) {
         return Ok(sandbox);
     }
 
@@ -2002,8 +2002,55 @@ async fn load_active_pids(
 }
 
 fn pid_from_run(run: Option<&run_entity::Model>) -> Option<i32> {
-    run.and_then(|model| model.pid)
-        .filter(|pid| pid_is_alive(*pid))
+    run.filter(|model| run_is_alive(model))
+        .and_then(|model| model.pid)
+}
+
+/// Whether a run's recorded process is still the one it started.
+///
+/// A run that started before the host last booted cannot be alive,
+/// whatever `kill(pid, 0)` says: after a reboot PIDs restart low and
+/// the recorded one is routinely reused by an unrelated process. Without
+/// this check such a sandbox stays `Running` forever (so it can never be
+/// removed) and stop/kill would signal the stranger.
+///
+/// `btime` is derived from the wall clock, so a forward clock step after
+/// boot (NTP fixing a wrong RTC) moves it later; [`BOOT_TIME_SLACK`]
+/// absorbs ordinary corrections. A step larger than that taken while a
+/// sandbox runs would misreport it as dead.
+fn run_is_alive(run: &run_entity::Model) -> bool {
+    let Some(pid) = run.pid else {
+        return false;
+    };
+    if let (Some(started_at), Some(boot)) = (run.started_at, host_boot_time())
+        && started_at < boot - BOOT_TIME_SLACK
+    {
+        return false;
+    }
+    pid_is_alive(pid)
+}
+
+/// Margin applied to [`host_boot_time`] by [`run_is_alive`].
+const BOOT_TIME_SLACK: chrono::Duration = chrono::Duration::minutes(10);
+
+/// Host boot time (UTC), from `btime` in `/proc/stat`. `None` where
+/// unavailable, which disables the boot-time check.
+fn host_boot_time() -> Option<chrono::NaiveDateTime> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let secs = stat
+            .lines()
+            .find_map(|l| l.strip_prefix("btime "))?
+            .trim()
+            .parse::<i64>()
+            .ok()?;
+        chrono::DateTime::from_timestamp(secs, 0).map(|t| t.naive_utc())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 async fn mark_sandbox_runtime_stale(
@@ -2908,6 +2955,33 @@ mod tests {
         remove_dir_if_exists(&sandbox_dir).unwrap();
 
         assert!(!sandbox_dir.exists());
+    }
+
+    #[test]
+    fn test_run_from_before_boot_is_dead_even_if_its_pid_is_taken() {
+        let now = chrono::Utc::now().naive_utc();
+        let run = |started_at| run_entity::Model {
+            id: 1,
+            sandbox_id: 1,
+            // Our own PID: certainly alive, standing in for a reused one.
+            pid: Some(std::process::id() as i32),
+            status: run_entity::RunStatus::Running,
+            exit_code: None,
+            exit_signal: None,
+            termination_reason: None,
+            termination_detail: None,
+            signals_sent: None,
+            started_at,
+            terminated_at: None,
+        };
+
+        assert!(super::run_is_alive(&run(Some(now))));
+        assert!(super::run_is_alive(&run(None)));
+        if let Some(boot) = super::host_boot_time() {
+            let before_boot = run(Some(boot - chrono::Duration::days(1)));
+            assert!(!super::run_is_alive(&before_boot));
+            assert_eq!(super::pid_from_run(Some(&before_boot)), None);
+        }
     }
 
     #[test]
